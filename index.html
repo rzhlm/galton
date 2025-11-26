@@ -1,0 +1,702 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Galton Board – Interactive</title>
+  <style>
+    body {
+      background: #111;
+      color: #eee;
+      font-family: sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      margin-top: 10px;
+    }
+    canvas {
+      border: 1px solid #555;
+      background: #000;
+      margin-top: 8px;
+      max-width: 100%;
+      height: auto;
+    }
+    .controls-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin: 4px 0;
+      font-size: 15px;
+      flex-wrap: wrap;
+      justify-content: center;
+    }
+    .controls-row label {
+      min-width: 70px;
+    }
+    button {
+      background: #333;
+      color: #eee;
+      border: 1px solid #666;
+      padding: 6px 14px;
+      cursor: pointer;
+      font-size: 15px;
+      border-radius: 4px;
+    }
+    button:hover {
+      background: #444;
+    }
+    button:disabled {
+      opacity: 0.4;
+      cursor: default;
+    }
+    input[type="range"] {
+      width: 220px;
+    }
+
+    @media (max-width: 700px) {
+      button {
+        padding: 10px 18px;
+        font-size: 16px;
+      }
+      .controls-row {
+        gap: 8px;
+      }
+      input[type="range"] {
+        width: 180px;
+      }
+    }
+
+    #statsContainer {
+      margin-top: 10px;
+      max-width: 100%;
+      overflow-x: auto;
+      font-size: 13px;
+    }
+    #statsContainer table {
+      border-collapse: collapse;
+      margin: 0 auto;
+    }
+    #statsContainer th,
+    #statsContainer td {
+      border: 1px solid #444;
+      padding: 4px 6px;
+      text-align: right;
+      white-space: nowrap;
+    }
+    #statsContainer th {
+      background: #222;
+    }
+  </style>
+</head>
+<body>
+  <h1>Galton Board</h1>
+
+  <!-- Controls -->
+  <div class="controls-row">
+    <button id="resetBtn">Reset</button>
+    <button id="restartBtn">Start again</button>
+  </div>
+
+  <div class="controls-row">
+    <label>Balls:</label>
+    <button id="ballsMinus50">-50</button>
+    <button id="ballsPlus50">+50</button>
+    <span id="ballsLabel"></span>
+  </div>
+
+  <div class="controls-row">
+    <label>Rows:</label>
+    <button id="rowsMinus1">-1</button>
+    <button id="rowsPlus1">+1</button>
+    <span id="rowsLabel"></span>
+  </div>
+
+  <div class="controls-row">
+    <label>Speed:</label>
+    <input id="speedSlider" type="range">
+    <span id="speedLabel"></span>
+  </div>
+
+  <div class="controls-row">
+    <label>Options:</label>
+    <label><input type="checkbox" id="slowMoToggle"> Slow motion</label>
+    <label><input type="checkbox" id="showStatsToggle" checked> Show stats</label>
+  </div>
+
+  <div class="controls-row">
+    <button id="oneBtn">Drop 1 ball</button>
+    <button id="allBtn">Drop remaining balls</button>
+  </div>
+
+  <canvas id="board" width="600" height="1000"></canvas>
+
+  <!-- Bin stats table -->
+  <div id="statsContainer"></div>
+
+  <script>
+    // ----- Canvas setup -----
+    const canvas = document.getElementById("board");
+    const ctx = canvas.getContext("2d");
+
+    const BASE_W = 600;
+    const BASE_H = 1000;
+    const viewportWidth = window.innerWidth || document.documentElement.clientWidth;
+    const scaleFactor = Math.min(1, (viewportWidth - 20) / BASE_W); // <= 1
+
+    canvas.width  = BASE_W * scaleFactor;
+    canvas.height = BASE_H * scaleFactor;
+
+    const W = canvas.width;
+    const H = canvas.height;
+
+    // ----- Defaults -----
+    const isNarrow = viewportWidth < 700;
+    const DEFAULT_ROWS = 16;
+    const DEFAULT_BALL_COUNT = isNarrow ? 120 : 200;
+    const DEFAULT_DROP_SPEED = 2.0;
+
+    const BALL_COLOR = "#0f0";
+    const topMargin = 40 * scaleFactor;
+
+    const bottomMargin = 620 * scaleFactor;
+    const separatorY = H - bottomMargin;
+
+    const binAreaHeight = 420 * scaleFactor;
+    const binBaseY = separatorY + binAreaHeight;
+
+    const chartTop = binBaseY + 30 * scaleFactor;
+    const chartBottom = H - 30 * scaleFactor;
+    const chartHeight = chartBottom - chartTop;
+
+    const centerX = W / 2;
+
+    // ----- Mutable parameters -----
+    let ROWS   = DEFAULT_ROWS;
+    let BALL_COUNT = DEFAULT_BALL_COUNT;
+    let BALL_RADIUS = 2 * scaleFactor;
+    let PIN_RADIUS  = 3 * scaleFactor;
+
+    // Geometry variables
+    let halfSpread = W * 0.3;
+    let laneStepX;
+    let binCount;
+    let rowSpacing;
+    let rowY = [];
+    let pins = [];
+
+    // State
+    let droppingBalls = [];
+    let settlingBalls = [];
+    let nextBallIndex = 0;
+    let bins = [];
+    let landedCount = 0;
+
+    // Stats-table state
+    let statsDirty = true;
+    let showStats = true;
+
+    // Speed and slider
+    const speedSlider   = document.getElementById("speedSlider");
+    const speedLabelEl  = document.getElementById("speedLabel");
+
+    speedSlider.min  = "0.5";
+    speedSlider.max  = "6.0";
+    speedSlider.step = "0.5";
+    speedSlider.value = DEFAULT_DROP_SPEED.toString();
+
+    let dropSpeed   = DEFAULT_DROP_SPEED;
+    let settleSpeed = dropSpeed * 1.2;
+
+    // Slow motion
+    const slowMoToggle    = document.getElementById("slowMoToggle");
+    const showStatsToggle = document.getElementById("showStatsToggle");
+    let slowMotionFactor  = 1.0;  // 1.0 = normal, <1 = slow
+
+    function naturalStep() {
+      return 2 * BALL_RADIUS + 2 * scaleFactor;
+    }
+
+    // ----- Geometry recomputation when ROWS changes -----
+    function recomputeGeometry() {
+      const pinAreaHeight = separatorY - topMargin;
+      rowSpacing = pinAreaHeight / ROWS;
+
+      rowY = [];
+      for (let r = 0; r < ROWS; r++) {
+        rowY[r] = topMargin + (r + 1) * rowSpacing;
+      }
+
+      halfSpread = W * 0.3;
+      laneStepX = halfSpread / ROWS;
+
+      binCount = ROWS + 1;
+      recomputePins();
+    }
+
+    function recomputePins() {
+      pins = [];
+      for (let r = 0; r < ROWS; r++) {
+        const y = rowY[r];
+        for (let j = 0; j <= r; j++) {
+          const lane = -r + 2 * j;
+          const x = centerX + lane * laneStepX;
+          pins.push({ x, y });
+        }
+      }
+    }
+
+    function binCenterX(k) {
+      const lane = -ROWS + 2 * k;
+      return centerX + lane * laneStepX;
+    }
+
+    // ----- Balls -----
+    function createBall() {
+      return {
+        lane: 0,
+        rowIndex: 0,
+        x: centerX,
+        y: 0,
+        vy: dropSpeed
+      };
+    }
+
+    function laneToBinIndex(lane) {
+      const idx = (lane + ROWS) / 2;
+      return Math.max(0, Math.min(binCount - 1, idx));
+    }
+
+    function spawnBall() {
+      if (nextBallIndex >= BALL_COUNT) return;
+      const b = createBall();
+      b.y -= nextBallIndex * 6 * scaleFactor;
+      droppingBalls.push(b);
+      nextBallIndex++;
+      updateButtons();
+      updateLabels();
+      ensureAnimationRunning();
+    }
+
+    // ----- Simulation step (dt in ms) -----
+    function update(dt) {
+      // Normalize dt to "60 FPS frames", then scale for slow motion
+      const timeScale = (dt / (1000 / 60)) * slowMotionFactor;
+
+      const newDropping = [];
+      const dropThresholdY = separatorY;
+
+      // 1) Balls through pins
+      for (const ball of droppingBalls) {
+        ball.y += ball.vy * timeScale;
+
+        if (ball.rowIndex < ROWS && ball.y >= rowY[ball.rowIndex]) {
+          if (Math.random() < 0.5) ball.lane -= 1;
+          else ball.lane += 1;
+          ball.rowIndex++;
+
+          if (ball.lane < -ROWS) ball.lane = -ROWS;
+          if (ball.lane > ROWS)  ball.lane = ROWS;
+
+          ball.x = centerX + ball.lane * laneStepX;
+        }
+
+        if (ball.y >= dropThresholdY && ball.rowIndex >= ROWS) {
+          const idx = laneToBinIndex(ball.lane);
+          const cx = binCenterX(idx);
+
+          let stackLevel = bins[idx];
+          for (const sb of settlingBalls) {
+            if (sb.binIndex === idx) stackLevel++;
+          }
+
+          const step = naturalStep();
+          const targetY = binBaseY - BALL_RADIUS - stackLevel * step;
+
+          settlingBalls.push({
+            x: cx,
+            y: dropThresholdY + BALL_RADIUS,
+            vy: settleSpeed,
+            binIndex: idx,
+            targetY
+          });
+        } else {
+          newDropping.push(ball);
+        }
+      }
+
+      droppingBalls = newDropping;
+
+      // 2) Balls settling in bins
+      const newSettling = [];
+      for (const sb of settlingBalls) {
+        sb.y += sb.vy * timeScale;
+        if (sb.y >= sb.targetY) {
+          bins[sb.binIndex]++;
+          landedCount++;
+          statsDirty = true;
+          updateButtons();
+          updateLabels();
+        } else {
+          newSettling.push(sb);
+        }
+      }
+      settlingBalls = newSettling;
+    }
+
+    // ----- Drawing helpers -----
+    function drawPins() {
+      ctx.fillStyle = "#555";
+      for (const p of pins) {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, PIN_RADIUS, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    function drawBallsInFlight() {
+      ctx.fillStyle = BALL_COLOR;
+      for (const ball of droppingBalls) {
+        ctx.beginPath();
+        ctx.arc(ball.x, ball.y, BALL_RADIUS, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      for (const sb of settlingBalls) {
+        ctx.beginPath();
+        ctx.arc(sb.x, sb.y, BALL_RADIUS, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    function drawBinWalls() {
+      ctx.strokeStyle = "#666";
+      ctx.lineWidth = 1.5 * scaleFactor;
+
+      const centers = [];
+      for (let i = 0; i < binCount; i++) centers.push(binCenterX(i));
+      const boundaries = [];
+
+      const leftGap = centers[1] - centers[0];
+      boundaries.push(centers[0] - leftGap / 2);
+      for (let i = 1; i < binCount; i++) {
+        boundaries.push((centers[i - 1] + centers[i]) / 2);
+      }
+      const rightGap = centers[binCount - 1] - centers[binCount - 2];
+      boundaries.push(centers[binCount - 1] + rightGap / 2);
+
+      for (const x of boundaries) {
+        ctx.beginPath();
+        ctx.moveTo(x, binBaseY);
+        ctx.lineTo(x, separatorY);
+        ctx.stroke();
+      }
+
+      ctx.strokeStyle = "#aaa";
+      ctx.lineWidth = 2 * scaleFactor;
+      ctx.beginPath();
+      ctx.moveTo(boundaries[0], binBaseY);
+      ctx.lineTo(boundaries[boundaries.length - 1], binBaseY);
+      ctx.stroke();
+
+      ctx.lineWidth = 1;
+    }
+
+    function drawStacks() {
+      const maxStackHeight = binAreaHeight - 2 * BALL_RADIUS;
+      const step = naturalStep();
+      const maxVisibleBalls = Math.max(1, Math.floor(maxStackHeight / step) + 1);
+
+      ctx.fillStyle = BALL_COLOR;
+      for (let i = 0; i < binCount; i++) {
+        const cx = binCenterX(i);
+        const colCount = bins[i];
+        const visibleBalls = Math.min(colCount, maxVisibleBalls);
+
+        for (let j = 0; j < visibleBalls; j++) {
+          const yCenter = binBaseY - BALL_RADIUS - j * step;
+          ctx.beginPath();
+          ctx.arc(cx, yCenter, BALL_RADIUS, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+
+    function drawHistogramAndCurve(probs) {
+      const maxCount = Math.max(1, ...bins);
+
+      // 1) Histogram bars
+      ctx.fillStyle = "rgba(52, 152, 219, 0.7)";
+      for (let i = 0; i < binCount; i++) {
+        const cx = binCenterX(i);
+        const barWidth = 1.8 * laneStepX;
+        const h = (bins[i] / maxCount) * chartHeight;
+        const xLeft = cx - barWidth / 2;
+        const yTop = chartBottom - h;
+        ctx.fillRect(xLeft, yTop, barWidth, h);
+      }
+
+      // 2) Chart baseline
+      ctx.strokeStyle = "#888";
+      ctx.beginPath();
+      ctx.moveTo(binCenterX(0) - laneStepX, chartBottom);
+      ctx.lineTo(binCenterX(binCount - 1) + laneStepX, chartBottom);
+      ctx.stroke();
+
+      // 3) Binomial curve
+      const maxP = Math.max(...probs, 0.00001);
+      ctx.strokeStyle = "#fff";
+      ctx.lineWidth = 2 * scaleFactor;
+      ctx.beginPath();
+      for (let k = 0; k < binCount; k++) {
+        const cx = binCenterX(k);
+        const y = chartBottom - (probs[k] / maxP) * chartHeight;
+        if (k === 0) ctx.moveTo(cx, y);
+        else ctx.lineTo(cx, y);
+      }
+      ctx.stroke();
+      ctx.lineWidth = 1;
+    }
+
+    // Binomial probability
+    function binomialProb(n, k) {
+      if (k < 0 || k > n) return 0;
+      let coeff = 1;
+      const kk = Math.min(k, n - k);
+      for (let i = 1; i <= kk; i++) {
+        coeff *= (n - (kk - i));
+        coeff /= i;
+      }
+      const p = Math.pow(0.5, n);
+      return coeff * p;
+    }
+
+    // FPS measurement
+    let animating = false;
+    let lastTimestamp = null;
+    let fps = 0;
+    let fpsAccum = 0;
+    let fpsFrames = 0;
+    const FPS_SAMPLES = 30;
+
+    function drawHUD() {
+      ctx.fillStyle = "#fff";
+      ctx.font = `${14 * scaleFactor}px sans-serif`;
+      ctx.textAlign = "right";
+      ctx.fillText(`Total: ${BALL_COUNT}`,  W - 10 * scaleFactor, 20 * scaleFactor);
+      ctx.fillText(`Landed: ${landedCount}`, W - 10 * scaleFactor, 38 * scaleFactor);
+      ctx.fillText(`FPS: ${fps.toFixed(1)}`, W - 10 * scaleFactor, 56 * scaleFactor);
+      ctx.textAlign = "left";
+    }
+
+    function draw() {
+      ctx.clearRect(0, 0, W, H);
+
+      ctx.strokeStyle = "#333";
+      ctx.beginPath();
+      ctx.moveTo(0, separatorY);
+      ctx.lineTo(W, separatorY);
+      ctx.stroke();
+
+      drawPins();
+      drawBallsInFlight();
+      drawBinWalls();
+      drawStacks();
+
+      // compute probs once per draw
+      const probs = [];
+      for (let k = 0; k < binCount; k++) {
+        probs.push(binomialProb(ROWS, k));
+      }
+      drawHistogramAndCurve(probs);
+      maybeUpdateStatsTable(probs);
+
+      drawHUD();
+    }
+
+    // ----- Stats table in the DOM -----
+    const statsContainer = document.getElementById("statsContainer");
+
+    function maybeUpdateStatsTable(probs) {
+      if (!showStats) {
+        statsContainer.innerHTML = "";
+        return;
+      }
+      if (!statsDirty) return;
+      statsDirty = false;
+
+      const total = Math.max(landedCount, 1); // base stats on balls that actually landed
+      let html = "<table><thead><tr>" +
+                 "<th>Bin</th><th>Actual</th><th>Expected</th>" +
+                 "<th>Actual %</th><th>Expected %</th><th>Δ %</th></tr></thead><tbody>";
+
+      for (let i = 0; i < binCount; i++) {
+        const actual = bins[i];
+        const p = probs[i];
+        const expectedBalls = p * total;
+        const actualPct = (actual / total) * 100;
+        const expectedPct = p * 100;
+        const diffPct = actualPct - expectedPct;
+
+        const diffStr =
+          (diffPct >= 0 ? "+" : "") + diffPct.toFixed(1) + "%";
+
+        html += `<tr>
+          <td>${i}</td>
+          <td>${actual}</td>
+          <td>${expectedBalls.toFixed(1)}</td>
+          <td>${actualPct.toFixed(1)}%</td>
+          <td>${expectedPct.toFixed(1)}%</td>
+          <td>${diffStr}</td>
+        </tr>`;
+      }
+
+      html += "</tbody></table>";
+      statsContainer.innerHTML = html;
+    }
+
+    // ----- Buttons & labels -----
+    const resetBtn      = document.getElementById("resetBtn");
+    const restartBtn    = document.getElementById("restartBtn");
+    const oneBtn        = document.getElementById("oneBtn");
+    const allBtn        = document.getElementById("allBtn");
+    const ballsMinus50  = document.getElementById("ballsMinus50");
+    const ballsPlus50   = document.getElementById("ballsPlus50");
+    const rowsMinus1    = document.getElementById("rowsMinus1");
+    const rowsPlus1     = document.getElementById("rowsPlus1");
+    const ballsLabelEl  = document.getElementById("ballsLabel");
+    const rowsLabelEl   = document.getElementById("rowsLabel");
+
+    function updateButtons() {
+      const remaining = BALL_COUNT - nextBallIndex;
+      oneBtn.disabled = remaining <= 0;
+      allBtn.disabled = remaining <= 0;
+    }
+
+    function updateLabels() {
+      ballsLabelEl.textContent = `Balls: ${BALL_COUNT}`;
+      rowsLabelEl.textContent  = `Rows: ${ROWS}`;
+      speedLabelEl.textContent = dropSpeed.toFixed(1);
+    }
+
+    function restartBoardCore() {
+      droppingBalls = [];
+      settlingBalls = [];
+      nextBallIndex = 0;
+      landedCount   = 0;
+      recomputeGeometry();
+      bins = new Array(binCount).fill(0);
+      statsDirty = true;
+      updateButtons();
+      updateLabels();
+      draw();
+    }
+
+    function fullReset() {
+      ROWS       = DEFAULT_ROWS;
+      BALL_COUNT = DEFAULT_BALL_COUNT;
+      speedSlider.value = DEFAULT_DROP_SPEED.toString();
+      dropSpeed   = DEFAULT_DROP_SPEED;
+      settleSpeed = dropSpeed * 1.1;
+      slowMoToggle.checked = false;
+      slowMotionFactor = 1.0;
+      showStatsToggle.checked = true;
+      showStats = true;
+      restartBoardCore();
+    }
+
+    function dropOne() {
+      spawnBall();
+    }
+
+    function dropAll() {
+      while (nextBallIndex < BALL_COUNT) {
+        spawnBall();
+      }
+    }
+
+    resetBtn.addEventListener("click", fullReset);
+    restartBtn.addEventListener("click", restartBoardCore);
+    oneBtn.addEventListener("click", dropOne);
+    allBtn.addEventListener("click", dropAll);
+
+    ballsMinus50.addEventListener("click", () => {
+      BALL_COUNT = Math.max(1, BALL_COUNT - 50);
+      restartBoardCore();
+    });
+
+    ballsPlus50.addEventListener("click", () => {
+      BALL_COUNT = Math.min(1000, BALL_COUNT + 50);
+      restartBoardCore();
+    });
+
+    rowsMinus1.addEventListener("click", () => {
+      ROWS = Math.max(2, ROWS - 1);
+      restartBoardCore();
+    });
+
+    rowsPlus1.addEventListener("click", () => {
+      ROWS = Math.min(50, ROWS + 1);
+      restartBoardCore();
+    });
+
+    speedSlider.addEventListener("input", () => {
+      dropSpeed   = parseFloat(speedSlider.value);
+      settleSpeed = dropSpeed * 1.1;
+      updateLabels();
+    });
+
+    slowMoToggle.addEventListener("change", () => {
+      slowMotionFactor = slowMoToggle.checked ? 0.3 : 1.0;
+    });
+
+    showStatsToggle.addEventListener("change", () => {
+      showStats = showStatsToggle.checked;
+      statsDirty = true;
+      draw(); // force redraw & possible stats refresh/clear
+    });
+
+    // ----- Animation loop with FPS measurement -----
+    function ensureAnimationRunning() {
+      if (!animating) {
+        animating = true;
+        lastTimestamp = null;
+        requestAnimationFrame(loop);
+      }
+    }
+
+    function loop(timestamp) {
+      if (!lastTimestamp) {
+        lastTimestamp = timestamp;
+      }
+      const dt = timestamp - lastTimestamp;
+      lastTimestamp = timestamp;
+
+      if (dt > 0 && dt < 1000) { // avoid crazy spikes when tab inactive
+        const instFps = 1000 / dt;
+        fpsAccum += instFps;
+        fpsFrames++;
+        if (fpsFrames >= FPS_SAMPLES) {
+          fps = fpsAccum / fpsFrames;
+          fpsAccum = 0;
+          fpsFrames = 0;
+        }
+      }
+
+      if (droppingBalls.length > 0 || settlingBalls.length > 0) {
+        update(dt);
+        draw();
+        requestAnimationFrame(loop);
+      } else {
+        draw();
+        animating = false;
+      }
+    }
+
+    // ----- Init -----
+    recomputeGeometry();
+    bins = new Array(binCount).fill(0);
+    statsDirty = true;
+    updateButtons();
+    updateLabels();
+    draw();  // initial static board
+  </script>
+</body>
+</html>
